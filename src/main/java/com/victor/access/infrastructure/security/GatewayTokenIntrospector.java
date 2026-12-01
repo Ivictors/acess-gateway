@@ -6,7 +6,9 @@ import com.victor.access.domain.repository.DeviceRepository;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtException;
@@ -30,6 +32,7 @@ public class GatewayTokenIntrospector implements OpaqueTokenIntrospector {
     private final String oidcAudience;
     private final JwtDecoder oidcDecoder;
 
+    @Autowired
     public GatewayTokenIntrospector(DeviceCredentialRepository credentials, DeviceRepository devices,
                                    DeviceTokenService tokens,
                                    @Value("${access.security.admin-token:}") String adminToken,
@@ -37,6 +40,14 @@ public class GatewayTokenIntrospector implements OpaqueTokenIntrospector {
                                    @Value("${access.security.oidc-issuer:}") String oidcIssuer,
                                    @Value("${access.security.oidc-jwk-set-uri:}") String oidcJwkSetUri,
                                    @Value("${access.security.oidc-audience:access-gateway}") String oidcAudience) {
+        this(credentials, devices, tokens, adminToken, oidcEnabled, oidcIssuer, oidcJwkSetUri,
+                oidcAudience, null);
+    }
+
+    GatewayTokenIntrospector(DeviceCredentialRepository credentials, DeviceRepository devices,
+                             DeviceTokenService tokens, String adminToken, boolean oidcEnabled,
+                             String oidcIssuer, String oidcJwkSetUri, String oidcAudience,
+                             JwtDecoder decoderForTesting) {
         if (!oidcEnabled && (adminToken.length() < 32 || adminToken.isBlank())) {
             throw new IllegalArgumentException("access.security.admin-token must have at least 32 characters");
         }
@@ -49,40 +60,44 @@ public class GatewayTokenIntrospector implements OpaqueTokenIntrospector {
         this.adminTokenHash = tokens.hash(adminToken);
         this.oidcEnabled = oidcEnabled;
         this.oidcAudience = oidcAudience;
-        if (oidcEnabled) {
+        if (oidcEnabled && decoderForTesting == null) {
             NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(oidcJwkSetUri).build();
             decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(oidcIssuer));
             this.oidcDecoder = decoder;
         } else {
-            this.oidcDecoder = null;
+            this.oidcDecoder = decoderForTesting;
         }
     }
 
     @Override
     public OAuth2AuthenticatedPrincipal introspect(String token) {
-        if (oidcEnabled && token.chars().filter(character -> character == '.').count() == 2) {
-            return introspectOidc(token);
-        }
         byte[] tokenHash = tokens.hash(token);
         if (!oidcEnabled && MessageDigest.isEqual(adminTokenHash, tokenHash)) {
             return new DefaultOAuth2AuthenticatedPrincipal("admin", Map.of("sub", "admin"),
                     List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
         }
-        UUID deviceId = credentials.findDeviceIdByTokenHash(tokenHash)
-                .orElseThrow(() -> new BadOpaqueTokenException("Invalid token"));
-        if (devices.findById(deviceId).filter(device -> device.isActive()).isEmpty()) {
-            throw new BadOpaqueTokenException("Invalid token");
+        Optional<UUID> deviceId = credentials.findDeviceIdByTokenHash(tokenHash);
+        if (deviceId.isPresent()) {
+            UUID id = deviceId.get();
+            if (devices.findById(id).filter(device -> device.isActive()).isEmpty()) {
+                throw new BadOpaqueTokenException("Invalid token");
+            }
+            return new DefaultOAuth2AuthenticatedPrincipal(id.toString(),
+                    Map.of("sub", id.toString()),
+                    List.of(new SimpleGrantedAuthority("ROLE_DEVICE")));
         }
-        return new DefaultOAuth2AuthenticatedPrincipal(deviceId.toString(),
-                Map.of("sub", deviceId.toString()),
-                List.of(new SimpleGrantedAuthority("ROLE_DEVICE")));
+        if (oidcEnabled) {
+            return introspectOidc(token);
+        }
+        throw new BadOpaqueTokenException("Invalid token");
     }
 
     private OAuth2AuthenticatedPrincipal introspectOidc(String token) {
         try {
             Jwt jwt = oidcDecoder.decode(token);
             Object realmAccess = jwt.getClaim("realm_access");
-            if (jwt.getAudience() == null || !jwt.getAudience().contains(oidcAudience)
+            if (jwt.getSubject() == null || jwt.getSubject().isBlank()
+                    || jwt.getAudience() == null || !jwt.getAudience().contains(oidcAudience)
                     || !(realmAccess instanceof Map<?, ?> roles)
                     || !(roles.get("roles") instanceof List<?> roleNames)
                     || !roleNames.contains("access-admin")) {
